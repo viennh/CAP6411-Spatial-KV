@@ -1,0 +1,8 @@
+# Same versions on the M4 and Newton so numbers are comparable.
+# On Newton, torch/torchvision come from the CUDA index (see envs/setup_newton.sh).
+torch==2.9.1
+torchvision==0.24.1
+numpy
+pillow
+tqdm
+scipy

@@ -1,0 +1,8 @@
+pretrained_models/
+fid_ref/
+samples/
+logs/
+results/samples_*/
+__pycache__/
+*.npz
+.DS_Store
