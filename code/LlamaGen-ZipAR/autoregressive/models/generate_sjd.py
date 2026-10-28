@@ -21,12 +21,15 @@ from autoregressive.models.generate import logits_to_probs, prefill
 
 
 def _cfg_logits(model, x, input_pos, cfg_scale, cfg_flag):
-    if cfg_scale > 1.0:
-        logits, _ = model(torch.cat([x, x]), cond_idx=None, input_pos=input_pos)
-        cond_logits, uncond_logits = torch.split(logits, len(logits) // 2, dim=0)
-        return uncond_logits + (cond_logits - uncond_logits) * cfg_scale if cfg_flag else cond_logits
-    logits, _ = model(x, cond_idx=None, input_pos=input_pos)
-    return logits
+    # Same attention kernel as the official vanilla/ZipAR decode loops (math SDPA on CUDA), so
+    # latency comparisons are like for like; without it SJD alone would use flash/mem-efficient.
+    with torch.backends.cuda.sdp_kernel(enable_flash=False, enable_mem_efficient=False, enable_math=True):
+        if cfg_scale > 1.0:
+            logits, _ = model(torch.cat([x, x]), cond_idx=None, input_pos=input_pos)
+            cond_logits, uncond_logits = torch.split(logits, len(logits) // 2, dim=0)
+            return uncond_logits + (cond_logits - uncond_logits) * cfg_scale if cfg_flag else cond_logits
+        logits, _ = model(x, cond_idx=None, input_pos=input_pos)
+        return logits
 
 
 def _multinomial(probs):

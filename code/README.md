@@ -4,14 +4,17 @@ Benchmark harness and working codebase for the CAP6411 project (LlamaGen + ZipAR
 
 ```
 code/
-  LlamaGen-ZipAR/      working copy of the official ZipAR LlamaGen code (unmodified so far;
-                       references/zipar/ stays pristine). Spatial-KV goes into
-                       autoregressive/models/{gpt.py,generate_zipar.py}.
+  LlamaGen-ZipAR/      working copy of the official ZipAR LlamaGen code (references/zipar/ stays pristine)
+    autoregressive/models/generate_sjd.py   Speculative Jacobi Decoding (new)
+    autoregressive/models/kv_cache.py       budgeted KV cache + eviction policies (new)
+    autoregressive/models/gpt.py            two small hooks for kv_cache.py; official path unchanged
   bench/
     common.py          device sync, model loading, forward-pass counter, memory, env metadata
     latency.py         latency / throughput / memory per (method, batch size) -> results/*.jsonl
     sample_fid.py      class-balanced, sharded, resumable sampling for FID/IS -> PNGs + .npz
     summarize.py       jsonl -> markdown/CSV table with speedups and ZipAR paper reference
+    kv_fidelity.py     KV-eviction quality proxy: KL(full || budget) on teacher-forced sequences, 24x24 maps
+  tests/test_decoding.py  CPU correctness tests (tiny random LlamaGen, fp32)
   envs/                requirements + setup scripts (M4 / Newton)
   scripts/             weight download, Newton SLURM jobs
   pretrained_models/   LlamaGen checkpoints (git-ignored)
@@ -36,6 +39,42 @@ FID_REF=1 bash scripts/download_weights.sh    # + VIRTUAL_imagenet256_labeled.np
 ```
 Before the first Newton run, fix the two `TODO(Newton)` items: the conda module name, and the
 GPU-type constraint in `scripts/newton/latency.slurm`. Every headline number must come from one GPU model.
+
+## Methods
+
+A method is `<decoder>[@<kv>]`, the same string for `latency.py` and `sample_fid.py`:
+
+| decoder | meaning |
+|---|---|
+| `vanilla` | raster next-token decoding (official LlamaGen loop) |
+| `zipar<w>` | official ZipAR, window w (e.g. `zipar16`) |
+| `sjd<L>` | Speculative Jacobi Decoding, L tokens per forward (default 16) |
+
+| kv | meaning (B = tokens kept per layer, incl. the class token) |
+|---|---|
+| (none) | official full cache |
+| `window<B>` | class token + B−1 most recent tokens |
+| `streaming<B>[s<k>]` | StreamingLLM: class token + k sink tokens (default 4) + most recent |
+| `h2o<B>[r<R>]` | H2O: class token + R most recent (default (B−1)/2) + heavy hitters by accumulated attention |
+
+The budgeted cache is physically smaller (`[B, H, budget, D]`), so memory savings are real. Each
+slot is tagged with its global position, and a query at position t sees the slots with
+0 ≤ pos ≤ t. Any decoding order works, so `zipar16@window128` and `sjd16@h2o128` run too. H2O
+needs attention probabilities, so it computes attention explicitly instead of with SDPA. It also
+makes one eviction decision per layer, with scores summed over heads, instead of the paper's
+per-head eviction. Spatial-KV becomes one more `Policy` subclass in `kv_cache.py`.
+
+SJD follows the official implementation
+([tyshiwo1/Accelerating-T2I-AR-with-SJD](https://github.com/tyshiwo1/Accelerating-T2I-AR-with-SJD)):
+random drafts are initialized uniformly, each draft d is accepted with probability min(1, p/q),
+and the first rejected token is resampled from norm(max(0, p−q)). In a batch, the accepted length
+is the minimum over the batch.
+
+Tests: `python tests/test_decoding.py` (about 20 s on CPU). It checks that:
+- with a budget of at least the sequence length, the budgeted cache matches the official one
+- window and StreamingLLM match the official model with the evicted positions masked out (max |Δlogit| < 1e-5)
+- greedy SJD equals greedy vanilla
+- SJD samples the same distribution as vanilla (TV distance at the noise floor)
 
 ## Latency benchmark
 
@@ -85,6 +124,16 @@ handles each step's tokens in a Python loop: per-token sampling, `torch.cat` ins
 with CPU tensors, so per-step overhead is a likely cause. This is not profiled yet. Newton numbers
 will show whether the gap is specific to MPS.
 
+## KV-eviction quality proxy
+
+```bash
+python bench/kv_fidelity.py --gpt-model GPT-XL --kv window64,window128,streaming128,h2o128 --n-images 32
+```
+The script samples reference sequences with the full cache, then teacher-forces them through
+every budgeted cache in lockstep. It reports KL(p_full ‖ p_budget) per token, top-1 agreement and
+ΔNLL, and saves 24×24 maps to `results/kv_fidelity_<model>.npz`. It ranks policies and budgets in
+minutes; FID remains the final quality metric.
+
 ## FID sampling (week 2)
 
 ```bash
@@ -92,6 +141,13 @@ python bench/sample_fid.py --gpt-model GPT-XL --method zipar16 --num-samples 100
 METHOD=zipar16 sbatch scripts/newton/sample_fid.slurm   # 4-way SLURM array, resumable
 python bench/sample_fid.py --out-dir samples/GPT-XL_zipar16_cfg2.0_n10000 --num-samples 10000 --pack-npz
 NPZ=samples/GPT-XL_zipar16_cfg2.0_n10000.npz sbatch scripts/newton/fid_eval.slurm
+```
+On the M4 (Newton is not reachable from the dev laptop), use the resumable driver and the
+`spatialkv-eval` TensorFlow env:
+```bash
+METHODS="vanilla zipar16" nohup bash scripts/m4/fid_samples.sh > logs/m4_fid.log 2>&1 &
+cd fid_ref && /opt/anaconda3/envs/spatialkv-eval/bin/python ../LlamaGen-ZipAR/evaluations/c2i/evaluator.py \
+    VIRTUAL_imagenet256_labeled.npz ../samples/GPT-XL_vanilla_cfg2.0_n10000.npz
 ```
 Image k has class k % 1000 (10 per class at 10k). Each batch is seeded by its index, so the
 output does not depend on how the work is sharded. Images are resized 384 → 256 with bicubic

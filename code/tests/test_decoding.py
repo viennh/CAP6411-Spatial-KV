@@ -17,6 +17,9 @@ from autoregressive.models import generate_sjd as gen_sjd  # noqa: E402
 from autoregressive.models import generate_zipar as gen_zipar  # noqa: E402
 from autoregressive.models.kv_cache import KVConfig  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+import replay as R  # noqa: E402
+
 torch.set_grad_enabled(False)
 
 
@@ -68,12 +71,12 @@ def test_full_budget_matches_official():
     m = tiny_model()
     labels, tokens = torch.tensor([3, 7]), torch.randint(0, 64, (2, 36))
     ref = teacher_forced_logits(m, labels, tokens)
-    for policy in ("full", "h2o"):
-        cfg = KVConfig(policy=policy, budget=37 if policy == "h2o" else 0, recent=8)
+    for policy, kw in (("full", {}), ("h2o", {}), ("spatial", {}), ("spatial", dict(alpha=1.0, future=True))):
+        cfg = KVConfig(policy=policy, budget=0 if policy == "full" else 37, recent=8, **kw)
         got = run_with_cfg(m, cfg, labels, tokens)
         err = (got - ref).abs().max().item()
-        assert err < 1e-4, f"{policy} full-budget mismatch {err}"
-        print(f"  {policy:9s} (budget >= seq) vs official: max |dlogit| = {err:.2e}")
+        assert err < 1e-4, f"{cfg.describe()} full-budget mismatch {err}"
+        print(f"  {cfg.describe():13s} (budget >= seq) vs official: max |dlogit| = {err:.2e}")
 
 
 def check_eviction(policy, budget, keep_fn, **kw):
@@ -107,6 +110,88 @@ def test_streaming_eviction():
                                                    set(range(max(1, t - recent + 1), t + 1))), n_sink=sinks)
 
 
+def spatial_keep_fn(budget, n_sink, future, grid=6, prefix=1, gamma=0.01):
+    """Pure-Python simulation of SpatialPolicy under teacher forcing (one position per forward)."""
+    seq = prefix + grid * grid              # cache length (max_seq_length); positions 0 .. seq-1
+    kept, history = [], {}
+
+    def prio(k, t):
+        ki, ti = k - prefix, t - prefix + 1
+        r, c, fr, fc = ki // grid, ki % grid, max(ti, 0) // grid, max(ti, 0) % grid
+        if future:
+            d = min(((fr - r) ** 2 + max(fc - c, 0) ** 2) ** 0.5, fr + 1 - r)
+        else:
+            d = ((r - fr) ** 2 + (c - fc) ** 2) ** 0.5
+        return 1.0 / (1 + d) + gamma * k / seq
+
+    for t in range(seq):
+        if len(kept) >= budget:
+            cand = [k for k in kept if k >= prefix + n_sink]
+            kept.remove(min(cand, key=lambda k: prio(k, t)))
+        kept.append(t)
+        history[t] = sorted(kept)
+    return lambda t: history[t]
+
+
+def test_spatial_eviction():
+    for future in (False, True):
+        for b, sinks in ((12, 4), (10, 0)):
+            check_eviction("spatial", b, spatial_keep_fn(b, sinks, future), n_sink=sinks, future=future)
+
+
+def test_spatial_keeps_row_above_when_future_aware():
+    """At budget < one row + 2, 'future' keeps the row-above tokens right of the front; 'cur' drops them."""
+    keep_cur, keep_fut = spatial_keep_fn(9, 0, False), spatial_keep_fn(9, 0, True)
+    t = 1 + 2 * 6 + 1                       # query generating image token (2, 2) -> row above is row 1
+    right_above = {1 + 6 + c for c in range(3, 6)}   # cache positions of (1, 3..5)
+    assert right_above <= set(keep_fut(t)), keep_fut(t)
+    assert not right_above <= set(keep_cur(t)), keep_cur(t)
+    print(f"  t={t}: cur keeps {keep_cur(t)}, future keeps {keep_fut(t)}")
+
+
+def test_spatial_attention_accounting():
+    """alpha > 0: per-layer tables; acc sums to one per (query, head, batch) row; cnt = rows that saw the slot."""
+    m = tiny_model(seed=6)
+    labels, tokens = torch.tensor([1, 3]), torch.randint(0, 64, (2, 36))
+    m.kv_config = KVConfig("spatial", 37, alpha=1.0, future=True)
+    try:
+        teacher_forced_logits(m, labels, tokens)
+        tables = [l.attention.kv_cache.table for l in m.layers]
+    finally:
+        m.kv_config = None
+    rows = 2 * 2 * 4                                         # 2B (CFG) x 4 heads per query
+    assert len({id(t) for t in tables}) == len(tables), "alpha > 0 must keep one slot table per layer"
+    for t in tables:
+        used = t.pos >= 0                                     # 37 slots, 36 positions written
+        order = t.pos[used].argsort()
+        pos, acc, cnt = t.pos[used][order], t.acc[used][order], t.cnt[used][order]
+        assert torch.equal(pos, torch.arange(36)), pos
+        assert abs(acc.sum().item() - rows * 36) < 1e-3, acc.sum()   # 36 queries, each softmax row sums to 1
+        assert torch.equal(cnt, rows * (36 - pos).float()), cnt     # query t sees slots with pos <= t
+        mean = acc / cnt
+        assert (mean <= 1 + 1e-6).all()
+    print(f"  per-layer tables; sum(acc) = {acc.sum().item():.1f} = {rows} rows x 36 queries; cnt exact")
+
+
+def test_spatial_attention_term_changes_eviction():
+    """Under eviction, alpha > 0 keeps different tokens per layer and differs from geometry-only."""
+    m = tiny_model(seed=7)
+    labels, tokens = torch.tensor([0, 5]), torch.randint(0, 64, (2, 36))
+    kept = {}
+    for a in (0.0, 4.0):
+        m.kv_config = KVConfig("spatial", 14, alpha=a, future=True)
+        try:
+            teacher_forced_logits(m, labels, tokens)
+            kept[a] = [frozenset(l.attention.kv_cache.table.pos.tolist()) for l in m.layers]
+        finally:
+            m.kv_config = None
+    assert len(set(kept[0.0])) == 1, "geometry-only must share one decision across layers"
+    assert len(set(kept[4.0])) > 1, "attention term should give per-layer decisions"
+    assert set(kept[4.0]) != set(kept[0.0])
+    print(f"  final kept sets: alpha=0 {sorted(kept[0.0][0])}; alpha=4 per layer "
+          + " | ".join(str(sorted(k)) for k in kept[4.0]))
+
+
 def test_budget_cache_is_small():
     m = tiny_model()
     m.kv_config = KVConfig(policy="window", budget=10)
@@ -115,6 +200,26 @@ def test_budget_cache_is_small():
     m.kv_config = None
     assert shapes == {(4, 4, 10, 16)}, shapes
     print(f"  window budget=10 allocates k_cache {shapes.pop()} (official: 40 slots)")
+
+
+def test_budget_cache_freed_without_gc():
+    # a replaced budgeted cache must be freed by refcounting alone (no manager <-> cache cycle)
+    import gc
+    import weakref
+    m = tiny_model()
+    gc.disable()
+    try:
+        for policy in ("full", "spatial"):
+            m.kv_config = KVConfig(policy=policy, budget=0 if policy == "full" else 20, alpha=1.0 if policy == "spatial" else 0)
+            m.setup_caches(max_batch_size=2, max_seq_length=37, dtype=torch.float32)
+            refs = [weakref.ref(m.kv_manager)] + [weakref.ref(l.attention.kv_cache) for l in m.layers]
+            m.kv_config = None
+            m.setup_caches(max_batch_size=2, max_seq_length=37, dtype=torch.float32)   # replaces them
+            alive = sum(r() is not None for r in refs)
+            assert alive == 0, f"{policy}: {alive} manager/cache objects still alive after replacement"
+    finally:
+        gc.enable()
+    print("  replaced budgeted caches are freed without the cyclic GC")
 
 
 def test_sjd_greedy_equals_vanilla():
@@ -165,7 +270,9 @@ def test_zipar_and_sjd_run_with_budget():
     m = tiny_model(seed=4)
     labels = torch.tensor([1, 2])
     kw = dict(cfg_scale=2.0, temperature=1.0, top_k=0, top_p=1.0, sample_logits=True)
-    for cfg in (KVConfig("window", 16), KVConfig("streaming", 16), KVConfig("h2o", 16, recent=6)):
+    for cfg in (KVConfig("window", 16), KVConfig("streaming", 16), KVConfig("h2o", 16, recent=6),
+                KVConfig("spatial", 16), KVConfig("spatial", 16, future=True),
+                KVConfig("spatial", 16, future=True, alpha=1.0)):
         m.kv_config = cfg
         m.reset_zipar(); m.zipar_window_size = 3
         z = gen_zipar.generate(m, labels, 36, **kw); m.reset_zipar()
@@ -173,7 +280,72 @@ def test_zipar_and_sjd_run_with_budget():
         v = gen_vanilla.generate(m, labels, 36, **kw)
         assert z.shape == s.shape == v.shape == (2, 36)
     m.kv_config = None
-    print("  vanilla / ZipAR / SJD run under window, streaming, h2o budgets")
+    print("  vanilla / ZipAR / SJD run under window, streaming, h2o, spatial budgets")
+
+
+def _record_tiny(kind, seed=5):
+    m = tiny_model(seed=seed)
+    m.zipar_window_size = 3
+    labels = torch.tensor([2, 6])
+    torch.manual_seed(0)
+    tokens, steps = R.record(m, labels, kind, 3, cfg_scale=2.0, keep_probs=True)
+    return m, labels, tokens, steps
+
+
+def test_replay_reproduces_recorded_decoding():
+    """Replaying the recorded forwards with the official cache gives exactly the sampled distributions."""
+    for kind in R.DECODERS:
+        m, labels, tokens, steps = _record_tiny(kind)
+        recorded = [p for st in steps for p in st.probs]                 # one [B, V] per sampled token
+        got = [lp[:, j].exp() for _, (lp,) in R.replay(m, steps, [None], 2) for j in range(lp.shape[1])]
+        idx = torch.cat([ti for ti, _ in R.replay(m, steps, [None], 2)])
+        err = max((a - b).abs().max().item() for a, b in zip(recorded, got))
+        assert len(got) == 36 and sorted(idx.tolist()) == list(range(36)), (len(got), idx)
+        assert err < 1e-5, f"{kind} replay mismatch {err}"
+        print(f"  {kind:7s} {len(steps):2d} forwards, replay vs recorded probs: max |dp| = {err:.1e}")
+
+
+def test_replay_full_cache_and_budget():
+    """Vanilla: no-eviction cache == official. ZipAR: they differ (official attends to unwritten zero
+    slots, F3). A budget >= sequence length must equal the no-eviction cache for both orders."""
+    for kind in R.DECODERS:
+        m, labels, tokens, steps = _record_tiny(kind)
+        kvs = [None, KVConfig("full"), KVConfig("spatial", 37), KVConfig("streaming", 37)]
+        d_off, d_bud = 0.0, 0.0
+        for _, (off, full, sp, stm) in R.replay(m, steps, kvs, 2):
+            d_off = max(d_off, (off - full).abs().max().item())
+            d_bud = max(d_bud, (sp - full).abs().max().item(), (stm - full).abs().max().item())
+        assert d_bud < 1e-4, f"{kind}: budget >= seq differs from full by {d_bud}"
+        if kind == "vanilla":
+            assert d_off < 1e-4, f"vanilla: full cache differs from official by {d_off}"
+        print(f"  {kind:7s} max |dlogp|: official vs full {d_off:.1e}, budget>=seq vs full {d_bud:.1e}")
+
+
+def test_masked_official_cache_equals_full():
+    """'masked' (official KVCache, unwritten positions masked in the causal mask) must give the same attention
+    as the budgeted no-eviction cache in ZipAR order, and leave vanilla (raster) unchanged."""
+    for kind in R.DECODERS:
+        m, labels, tokens, steps = _record_tiny(kind)
+        d_full, d_off = 0.0, 0.0
+        for _, (off, full, msk) in R.replay(m, steps, [None, KVConfig("full"), KVConfig("masked")], 2):
+            d_full = max(d_full, (msk - full).abs().max().item())
+            d_off = max(d_off, (msk - off).abs().max().item())
+        assert not m.mask_unwritten and m.kv_written is None, "replay must not leave the mask switched on"
+        assert d_full < 1e-4, f"{kind}: masked differs from full by {d_full}"
+        if kind == "vanilla":
+            assert d_off < 1e-4, f"vanilla: masked differs from official by {d_off}"
+        else:
+            assert d_off > 1e-2, f"zipar: masked should differ from official (F3), got {d_off}"
+        print(f"  {kind:7s} max |dlogp|: masked vs full {d_full:.1e}, masked vs official {d_off:.1e}")
+    # and it runs in every decoder, as the official cache does (no budgeted cache installed)
+    m = tiny_model(seed=4)
+    kw = dict(cfg_scale=2.0, temperature=1.0, top_k=0, top_p=1.0, sample_logits=True)
+    m.kv_config = KVConfig("masked")
+    m.reset_zipar(); m.zipar_window_size = 3
+    z = gen_zipar.generate(m, torch.tensor([1, 2]), 36, **kw); m.reset_zipar()
+    s = gen_sjd.generate(m, torch.tensor([1, 2]), 36, sjd_window=6, **kw)
+    assert m.kv_manager is None and z.shape == s.shape == (2, 36)
+    m.kv_config = None
 
 
 if __name__ == "__main__":

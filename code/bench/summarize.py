@@ -5,6 +5,8 @@
 
 Speedup is relative to vanilla on the same device / model / batch size / tag.
 When a config was run more than once, the latest record wins.
+ar_peak_gb is the generation-only peak (records from before Oct 28 have only peak_gb, which includes
+the VQ decode); max-batch runs (--batch-sizes max) are flagged in the max_batch column.
 """
 import argparse
 import csv
@@ -40,14 +42,18 @@ def rows(records):
         ref = r.get("paper_ref") or {}
         out.append({
             **row, "status": "ok",
-            "steps": r["forward_passes"],
+            "steps": round(r["forward_passes"], 1),
             "ar_s": round(ar["mean"], 3), "ar_std": round(ar["std"], 3),
             "decode_s": round(r["decode_latency_s"]["mean"], 3),
             "img_per_s": round(r["images_per_s"], 3),
             "ms_per_step": round(r["ms_per_step"], 2),
             "speedup": round(b["ar_latency_s"]["mean"] / ar["mean"], 2) if b else None,
             "step_reduction": f"{100 * (1 - r['forward_passes'] / b['forward_passes']):.1f}%" if b else None,
+            "ar_img_per_s": round(r["ar_images_per_s"], 3),
             "peak_gb": round(r["peak_mem_gb"], 2), "kv_gb": round(r["kv_cache_gb"], 3),
+            "ar_peak_gb": round(r["ar_peak_mem_gb"], 2) if "ar_peak_mem_gb" in r else None,
+            "mem_cap_gb": r.get("mem_cap_gb"),
+            "max_batch": "yes" if "max_batch" in r else None,
             "paper_steps": ref.get("steps"), "paper_s": ref.get("latency_s"),
             "paper_speedup": None,
         })
@@ -63,7 +69,8 @@ def rows(records):
 
 def to_markdown(table):
     cols = ["device", "model", "bs", "method", "steps", "paper_steps", "ar_s", "ar_std", "speedup", "paper_speedup",
-            "step_reduction", "ms_per_step", "decode_s", "img_per_s", "peak_gb", "kv_gb", "paper_s"]
+            "step_reduction", "ms_per_step", "decode_s", "img_per_s", "ar_img_per_s", "ar_peak_gb", "peak_gb", "kv_gb",
+            "mem_cap_gb", "max_batch", "paper_s"]
     lines = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
     for r in table:
         lines.append("| " + " | ".join("" if r.get(c) is None else str(r.get(c, r.get("status", ""))) for c in cols) + " |")

@@ -231,8 +231,9 @@ class Attention(nn.Module):
             keys, values = self.kv_cache.update(input_pos, xk, xv)
         else:
             keys, values = xk, xv
-        keys = keys.repeat_interleave(self.n_head // self.n_kv_head, dim=1)
-        values = values.repeat_interleave(self.n_head // self.n_kv_head, dim=1)
+        if self.n_kv_head != self.n_head:  # GQA only; repeat_interleave(1) would copy the whole cache every pass
+            keys = keys.repeat_interleave(self.n_head // self.n_kv_head, dim=1)
+            values = values.repeat_interleave(self.n_head // self.n_kv_head, dim=1)
 
         output = F.scaled_dot_product_attention(
             xq, keys, values, 
@@ -306,6 +307,10 @@ class Transformer(nn.Module):
         self.tokens_per_row = grid_size
         self.zipar_window_size = 8
         self.need_clear_last_kvcache = False
+        # Spatial-KV: hide cache positions not written yet (kv_config policy "masked"). Without it, ZipAR's next
+        # row attends to zero K/V in the unfinished part of the row above (finding F3/F16)
+        self.mask_unwritten = False
+        self.kv_written = None
         self.reset_zipar()
 
     def reset_zipar(self):
@@ -335,7 +340,10 @@ class Transformer(nn.Module):
         max_seq_length = find_multiple(max_seq_length, 8)
         self.max_seq_length = max_seq_length
         self.max_batch_size = max_batch_size
-        budgeted = getattr(self, "kv_config", None) is not None and self.kv_config.policy != "official"
+        policy = getattr(self, "kv_config", None) and self.kv_config.policy
+        budgeted = policy not in (None, "official", "masked")
+        self.mask_unwritten = policy == "masked"
+        self.kv_written = torch.zeros(max_seq_length, dtype=torch.bool) if self.mask_unwritten else None
         for b in self.layers:
             # budgeted caches are installed below; skip the full allocation so peak memory stays honest
             b.attention.kv_cache = None if budgeted else KVCache(max_batch_size, max_seq_length, self.config.n_head, head_dim, dtype)
@@ -373,6 +381,9 @@ class Transformer(nn.Module):
             
             bs = token_embeddings.shape[0]
             mask = self.causal_mask[:bs, None, input_pos]
+            if self.mask_unwritten:  # positions in this forward are written before attention (KVCache.update)
+                self.kv_written[input_pos] = True
+                mask = mask & self.kv_written
             h = self.tok_dropout(token_embeddings)
             self.freqs_cis = self.freqs_cis
         

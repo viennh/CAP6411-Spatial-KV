@@ -1,4 +1,4 @@
-"""Generate class-balanced ImageNet samples for FID/IS (single GPU, shardable, resumable).
+"""Class-balanced ImageNet samples for FID/IS (single GPU, shardable, resumable).
 
 Image k gets class k % 1000, so 10k samples = 10 per class. Each batch is seeded
 by its index, so the output is identical however the work is split across shards.
@@ -29,7 +29,7 @@ def pack_npz(out_dir, num_samples):
     if missing:
         raise SystemExit(f"{len(missing)} samples missing (first: {missing[:5]}); finish all shards first")
     arr = np.stack([np.asarray(Image.open(out_dir / f"{k:06d}.png").convert("RGB")) for k in tqdm(range(num_samples), desc="pack")])
-    npz = out_dir.with_suffix(".npz")
+    npz = out_dir.parent / f"{out_dir.name}.npz"  # not with_suffix: "cfg2.0_n10000" has a dot
     np.savez(npz, arr_0=arr)
     print(f"saved {npz} {arr.shape}")
 

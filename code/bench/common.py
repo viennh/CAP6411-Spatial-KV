@@ -45,6 +45,11 @@ PAPER_REF = {
     ("GPT-XL", "zipar16"): {"steps": 423, "latency_s": 16.46},
     ("GPT-XL", "zipar14"): {"steps": 378, "latency_s": 14.89},
     ("GPT-XL", "zipar12"): {"steps": 331, "latency_s": 13.17},
+    # SJD rows: window not stated in the paper (16 = official default). XL SJD and XL ZipAR-12 report
+    # the same latency (13.17 s, -41.8%); ZipAR-12's -41.8% also fits 335 steps, not its own 331,
+    # so one of the two XL rows is probably a copy error. Treat both latencies with suspicion.
+    ("GPT-L", "sjd16"): {"steps": 367, "latency_s": 10.83},
+    ("GPT-XL", "sjd16"): {"steps": 335, "latency_s": 13.17},
 }
 
 
@@ -97,6 +102,24 @@ def peak_memory(device, tracker=None):
     if tracker is not None:
         return tracker.mem_peak
     return allocated_memory(device)
+
+
+def set_memory_cap(device, cap_gb):
+    """Limit this process to cap_gb of device memory (allocations beyond it raise OOM). Returns the
+    usable bytes: the cap, or the whole device without one."""
+    if device.type == "cuda":
+        total = torch.cuda.get_device_properties(device.index or 0).total_memory
+        if cap_gb:
+            torch.cuda.set_per_process_memory_fraction(min(1.0, cap_gb * 2**30 / total), device)
+        return int(cap_gb * 2**30) if cap_gb else total
+    if device.type == "mps":
+        total = torch.mps.recommended_max_memory()
+        if cap_gb:
+            torch.mps.set_per_process_memory_fraction(min(2.0, cap_gb * 2**30 / total))
+        return int(cap_gb * 2**30) if cap_gb else total
+    if cap_gb:
+        raise ValueError("--mem-cap-gb needs a CUDA or MPS device")
+    return 0
 
 
 def is_oom(err):
@@ -174,22 +197,28 @@ def load_gpt(device, gpt_model="GPT-XL", gpt_ckpt=None, image_size=384, downsamp
 
 # --------------------------------------------------------------------------- generation
 def parse_kv(spec):
-    """'window128' / 'streaming128' / 'h2o128' / 'h2o128r32' -> KVConfig; '' -> None (official cache)."""
+    """'window128' / 'streaming128' / 'h2o128' / 'h2o128r32' / 'spatial128' / 'spatial128s0f' / 'spatial128fa1'
+    -> KVConfig; '' -> None (official cache); 'masked' = official cache with unwritten positions masked. Spatial suffixes: s<n> sinks (default 4), f = distance to the
+    future front, a<alpha> = weight of the attention term (default 0, geometry only)."""
     if not spec:
         return None
     import re
-    m = re.fullmatch(r"(window|streaming|h2o|full)(\d*)(?:s(\d+))?(?:r(\d+))?", spec)
+    m = re.fullmatch(r"(window|streaming|h2o|spatial|full|masked)(\d*)(?:s(\d+))?(?:r(\d+))?(f)?(?:a(\d+(?:\.\d+)?))?", spec)
     if not m:
         raise ValueError(f"bad kv spec {spec!r}")
-    policy, budget, sink, recent = m.groups()
-    return KVConfig(policy=policy, budget=int(budget or 0), n_sink=int(sink or 4), recent=int(recent) if recent else -1)
+    policy, budget, sink, recent, fut, alpha = m.groups()
+    if (fut or alpha) and policy != "spatial":
+        raise ValueError(f"suffixes 'f' and 'a<alpha>' only apply to spatial: {spec!r}")
+    return KVConfig(policy=policy, budget=int(budget or 0), n_sink=int(sink) if sink else 4,
+                    recent=int(recent) if recent else -1, future=bool(fut), alpha=float(alpha or 0))
 
 
 def parse_method(m):
     """'<decoder>[@<kv>]' -> (kind, window, KVConfig|None).
 
     decoder: vanilla | zipar<w> (ZipAR window) | sjd<L> (SJD window, default 16)
-    kv:      window<B> | streaming<B>[s<sinks>] | h2o<B>[r<recent>]   (B = tokens kept per layer)
+    kv:      window<B> | streaming<B>[s<sinks>] | h2o<B>[r<recent>] | spatial<B>[s<sinks>][f][a<alpha>]
+             (B = tokens kept per layer)
     """
     m = m.strip().lower().replace(":", "").replace("-", "")
     dec, _, kv = m.partition("@")

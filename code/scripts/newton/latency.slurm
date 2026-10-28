@@ -3,7 +3,7 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=48G
-#SBATCH --time=02:00:00
+#SBATCH --time=08:00:00
 #SBATCH --output=logs/%x-%j.out
 # TODO(Newton): pin ONE GPU model for every headline number, e.g. --constraint=<gpu-feature>
 #               or --gres=gpu:<type>:1 (check `sinfo -o "%P %G %f"`). Record it in the report.
@@ -19,7 +19,7 @@ source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate spatialkv
 nvidia-smi
 MODELS=${MODELS:-GPT-XL GPT-L}
-METHODS=${METHODS:-vanilla,zipar16,zipar14,zipar12,zipar8}
+METHODS=${METHODS:-vanilla,zipar16,zipar14,zipar12,zipar8,sjd16}
 BS=${BS:-1}
 for M in $MODELS; do
   python bench/latency.py --gpt-model "$M" --methods "$METHODS" --batch-sizes "$BS" \
