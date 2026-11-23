@@ -7,6 +7,8 @@ from torch.nn import functional as F
 import torch._dynamo.config
 import torch._inductor.config
 import copy
+
+from autoregressive.models.gpt import decode_sdp_context
 # torch._inductor.config.coordinate_descent_tuning = True
 # torch._inductor.config.triton.unique_kernel_names = True
 # torch._inductor.config.fx_graph_cache = True # Experimental feature to reduce compilation times, will be on by default in future
@@ -108,7 +110,7 @@ def decode_n_tokens(
     new_tokens, new_probs = [], []
     cfg_flag = True
     for i in range(num_new_tokens):
-        with torch.backends.cuda.sdp_kernel(enable_flash=False, enable_mem_efficient=False, enable_math=True): # Actually better for Inductor to codegen attention here
+        with decode_sdp_context(): # Actually better for Inductor to codegen attention here
             if cfg_interval > -1 and i > cfg_interval:
                 cfg_flag = False
             next_token, next_prob = decode_one_token(
@@ -134,7 +136,7 @@ def decode_n_tokens_zipar(
     model_forward_times = 0
 
     while input_ids.shape[1] < model.block_size:
-        with torch.backends.cuda.sdp_kernel(enable_flash=False, enable_mem_efficient=False, enable_math=True): # Actually better for Inductor to codegen attention here
+        with decode_sdp_context(): # Actually better for Inductor to codegen attention here
             if cfg_interval > -1 and num_generated_tokens > cfg_interval:
                 cfg_flag = False
 

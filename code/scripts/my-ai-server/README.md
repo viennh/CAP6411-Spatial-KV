@@ -97,6 +97,35 @@ GPUs, or after it. Run a batch-1 job and a sweep one after the other, not side b
     bash scripts/my-ai-server/latency.sh ) > /dev/null 2>&1 &
 ```
 
+## RQ3: parallel decoding x KV budget (ImageNet)
+
+```bash
+# grid: zipar{16,12,8} x {masked, spatial256fa1000, spatial128fa1000, streaming128} + baselines
+GPUS="0" PHASE=fid INSTALL_DEPS=0 nohup bash scripts/my-ai-server/rq3.sh > /dev/null 2>&1 &                       # FID-10k
+CUDA_VISIBLE_DEVICES=1 PHASE=latency INSTALL_DEPS=0 nohup bash scripts/my-ai-server/rq3.sh > /dev/null 2>&1 &     # max batch under 24 GB
+PHASE=report bash scripts/my-ai-server/rq3.sh                     # table + results/rq3_pareto_cap24.png
+```
+Controls: `WINDOWS`, `CACHES`, `BASELINES`, `MEM_CAP_GB`.
+
+All remaining ImageNet work in one command (`week5_queue.sh`): GPU 1 runs `latency_kv.sh` then the RQ3 latency
+phase; GPU 0 runs third seeds (`vanilla@spatial64fa1000+s2 vanilla@streaming64+s2`) then the RQ3 FID phase; the
+report runs when both finish. Progress: `logs/week5_queue_<RUN_ID>.log`.
+```bash
+INSTALL_DEPS=0 nohup bash scripts/my-ai-server/week5_queue.sh > /dev/null 2>&1 &   # LAT_GPU, FID_GPU, SEED_METHODS
+```
+
+## Text-to-image: LlamaGen T2I-XL vs FLUX.1 [schnell] on COCO-2017 val (5k)
+
+```bash
+INSTALL_DEPS=1 bash scripts/my-ai-server/download_t2i.sh          # once: T2I-XL, flan-t5-xl, FLUX (~33 GB), COCO val2017
+GPUS="0 1" INSTALL_DEPS=0 METHODS="vanilla zipar16@masked zipar8@masked sjd16 vanilla@spatial376fa1000 flux4" \
+  nohup bash scripts/my-ai-server/coco_pipeline.sh > /dev/null 2>&1 &      # FID (clean-fid) + CLIP score
+CUDA_VISIBLE_DEVICES=1 INSTALL_DEPS=0 nohup bash scripts/my-ai-server/latency_t2i.sh > /dev/null 2>&1 &
+```
+- Results: `results/coco_<method>_n5000.json`, `results/latency_t2i_bv-ai-server.jsonl` (+ summary CSV).
+- KV budgets count the 120 caption tokens: `spatial376` = 120 + 256 image tokens (25% of 1024).
+- FLUX runs at 512 px, 4 steps, no guidance; LlamaGen at 512 px, cfg 7.5, top-k 1000. Both are scored at 256 px.
+
 ## Common controls
 
 - `SKV_CODE_ROOT`: the `code/` directory; defaults to the one this folder is in
@@ -106,6 +135,8 @@ GPUs, or after it. Run a batch-1 job and a sweep one after the other, not side b
 - `INSTALL_DEPS=0`: skip `pip install` (use after the first successful run).
 - `TORCH_INDEX_URL`: defaults to `https://download.pytorch.org/whl/cu128`; Linux only.
 - `ALLOW_CPU=1`: skip the GPU check (deliberate CPU smoke test only).
+- `SKV_TORCH` / `SKV_TORCHVISION` (default `2.9.1+cu128` / `0.24.1+cu128`): every GPU launcher refuses any
+  other build (exit 5) and prints the restore command; `ALLOW_TORCH_MISMATCH=1` overrides.
 - `RUN_ID`: names the log files; defaults to a timestamp.
 - latency: `MODELS`, `METHODS`, `BS` (numbers and/or `max`), `N_WARMUP`, `N_RUNS`, `TAG`, `OUT`,
   `MEM_CAP_GB` (cap this process's GPU memory; `max` fills up to it), `MAX_BATCH_LIMIT`.

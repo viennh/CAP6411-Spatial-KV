@@ -63,6 +63,11 @@ activate_python_env() {
   conda activate "${env}"
 }
 
+# The torch build every result so far was measured with; require_gpu refuses any other.
+SKV_TORCH="${SKV_TORCH:-2.9.1+cu128}"
+SKV_TORCHVISION="${SKV_TORCHVISION:-0.24.1+cu128}"
+TORCH_INDEX_URL="${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}"
+
 install_deps() {
   # Same torch/torchvision as the M4 and Newton (envs/requirements.txt), so numbers stay comparable.
   # cu128 wheels cover Ampere through Blackwell (sm_120); TORCH_INDEX_URL overrides.
@@ -71,8 +76,8 @@ install_deps() {
     return
   fi
   if [[ "$(uname -s)" == "Linux" ]]; then
-    TORCH_INDEX_URL="${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}"
-    python3 -m pip install torch==2.9.1 torchvision==0.24.1 --index-url "${TORCH_INDEX_URL}" --quiet
+    python3 -m pip install "torch==${SKV_TORCH%%+*}" "torchvision==${SKV_TORCHVISION%%+*}" \
+      --index-url "${TORCH_INDEX_URL}" --quiet
   fi
   python3 -m pip install -r "${SKV_CODE_ROOT}/envs/requirements.txt" --quiet
   python3 - <<'PY'
@@ -89,6 +94,19 @@ if torch.cuda.is_available():
 PY
 }
 
+install_t2i_deps() {
+  # Text-to-image comparison (envs/requirements_t2i.txt), pinned to the installed torch so pip never swaps it.
+  INSTALL_DEPS="${INSTALL_DEPS:-1}"
+  if [[ "${INSTALL_DEPS}" != "1" ]]; then
+    return
+  fi
+  local pins
+  pins="$(mktemp)"
+  python3 -c "import torch, torchvision; print(f'torch=={torch.__version__}'); print(f'torchvision=={torchvision.__version__}')" > "${pins}"
+  python3 -m pip install -r "${SKV_CODE_ROOT}/envs/requirements_t2i.txt" -c "${pins}" --quiet
+  rm -f "${pins}"
+}
+
 install_eval_deps() {
   # ADM evaluator (FID/IS/precision/recall) needs TensorFlow; it lives in its own env.
   INSTALL_DEPS="${INSTALL_DEPS:-1}"
@@ -98,10 +116,32 @@ install_eval_deps() {
   python3 -m pip install "tensorflow[and-cuda]" "numpy<2" scipy requests tqdm --quiet
 }
 
+require_torch() {
+  # On 2026-10-29 an unpinned pip install replaced torch 2.9.1 with 2.15.0 but left torchvision behind:
+  # latency.py crashed on `import torchvision`, and sampling (no torchvision) would have silently mixed
+  # torch builds into the results. Refuse anything but SKV_TORCH / SKV_TORCHVISION.
+  # ALLOW_TORCH_MISMATCH=1 runs anyway (numbers are then not comparable with earlier ones).
+  if [[ "${ALLOW_TORCH_MISMATCH:-0}" == "1" ]]; then
+    echo "  ALLOW_TORCH_MISMATCH=1: not checking the torch version"
+    return 0
+  fi
+  local got
+  # stdout only: torch prints allocator warnings (e.g. a deprecated PYTORCH_CUDA_ALLOC_CONF) on stderr
+  got="$(python3 -c "import torch, torchvision; print(torch.__version__, torchvision.__version__)" 2>/dev/null | tail -1 || true)"
+  got="${got:-import failed (run: python3 -c 'import torch, torchvision')}"
+  if [[ "${got}" != "${SKV_TORCH} ${SKV_TORCHVISION}" ]]; then
+    echo "ERROR: expected torch ${SKV_TORCH} + torchvision ${SKV_TORCHVISION}, got: ${got}" >&2
+    echo "  Restore with: python3 -m pip install torch==${SKV_TORCH%%+*} torchvision==${SKV_TORCHVISION%%+*} --index-url ${TORCH_INDEX_URL}" >&2
+    exit 5
+  fi
+  echo "  torch OK    : ${got}"
+}
+
 require_gpu() {
   # Stop before any model loads if no GPU is usable: bench/common.py falls back to CPU silently
   # with --device auto, which would produce latency numbers from the wrong device.
   # ALLOW_CPU=1 runs anyway (a deliberate CPU smoke test).
+  require_torch
   if [[ "${ALLOW_CPU:-0}" == "1" ]]; then
     echo "  ALLOW_CPU=1: not checking for a GPU"
     return 0

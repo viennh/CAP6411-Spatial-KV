@@ -5,6 +5,8 @@
 #   llama:    https://github.com/facebookresearch/llama/blob/main/llama/model.py
 #   gpt-fast: https://github.com/pytorch-labs/gpt-fast/blob/main/model.py
 #   PixArt:   https://github.com/PixArt-alpha/PixArt-alpha/blob/master/diffusion/model/nets/PixArt_blocks.py
+import contextlib
+import os
 from dataclasses import dataclass
 from typing import Optional, List
 
@@ -13,6 +15,25 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 from utils.drop_path import DropPath
+
+
+# Attention kernel while decoding. "math" is the released code's choice: the decode loops force SDPA's math kernel
+# ("better for Inductor to codegen attention", i.e. written for torch.compile). Run eagerly, that kernel scales and
+# copies the whole K cache in every layer. "fused" lets SDPA pick a fused kernel (flash / memory-efficient / cuDNN)
+# and makes the budgeted cache's explicit attention skip its fp32 copies of the cache. Set SKV_ATTN or set_attn_impl().
+ATTN_IMPL = os.environ.get("SKV_ATTN", "math")
+
+
+def set_attn_impl(impl):
+    global ATTN_IMPL
+    assert impl in ("math", "fused"), impl
+    ATTN_IMPL = impl
+
+
+def decode_sdp_context():
+    if ATTN_IMPL == "fused":
+        return contextlib.nullcontext()
+    return torch.backends.cuda.sdp_kernel(enable_flash=False, enable_mem_efficient=False, enable_math=True)
 
 
 def find_multiple(n: int, k: int):
@@ -223,7 +244,7 @@ class Attention(nn.Module):
         xq, xk, xv = map(lambda x: x.transpose(1, 2), (xq, xk, xv))
 
         if self.kv_cache is not None and hasattr(self.kv_cache, "attend"):  # budgeted cache (kv_cache.py)
-            output = self.kv_cache.attend(xq, xk, xv, input_pos)
+            output = self.kv_cache.attend(xq, xk, xv, input_pos, mask)
             output = output.transpose(1, 2).contiguous().view(bsz, seqlen, self.dim)
             return self.resid_dropout(self.wo(output))
 

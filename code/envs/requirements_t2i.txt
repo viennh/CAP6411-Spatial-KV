@@ -1,0 +1,13 @@
+# Text-to-image comparison (bench/t2i.py, sample_coco.py, coco_eval.py, latency_t2i.py), on top of requirements.txt.
+# LlamaGen T2I's caption encoder (language/t5.py)
+transformers
+sentencepiece
+protobuf
+ftfy
+beautifulsoup4
+# FLUX.1 [schnell]
+diffusers
+accelerate
+# COCO FID (clean-fid) and CLIP score (OpenCLIP)
+clean-fid
+open_clip_torch

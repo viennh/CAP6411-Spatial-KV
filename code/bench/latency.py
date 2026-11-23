@@ -14,9 +14,10 @@ Examples
   python bench/latency.py --methods vanilla,vanilla@streaming128 --batch-sizes 1,64,max --mem-cap-gb 24
 
 Memory: ar_peak_mem_gb is the allocator peak during token generation only (weights + KV cache +
-activations); the VQ decode is measured separately (decode_peak_mem_gb) and, above --decode-chunk
-images, run in chunks, so it never sets the batch limit. peak_mem_gb (max of both) is kept for older
-records, whose peak included the decode.
+activations); the VQ decode is measured separately (decode_peak_mem_gb), after the KV cache is freed and,
+above --decode-chunk images, in chunks, so it never sets the batch limit. peak_mem_gb (max of both) is
+kept for older records, whose peak included the decode. Records before Oct 30 decoded with the cache still
+allocated: under a memory cap they could OOM in the decode even though generation fit.
 """
 import argparse
 import statistics
@@ -39,11 +40,17 @@ def summarize(xs):
 def decode_chunked(vq, tokens, image_size, chunk):
     if chunk <= 0 or tokens.shape[0] <= chunk:
         return C.decode_tokens(vq, tokens, image_size)
-    # keep only the first chunk: the images are not used beyond the optional sample grid
+    # Keep only the first chunk, on the CPU: the images are not used beyond the optional sample grid. On Nov 2
+    # every budgeted max-batch search (batches 144-440) hit OOM here, not in generation: the same 4.50 GiB request
+    # with 20.6 GB in use at every batch size, i.e. the second full chunk while the first chunk's output and its
+    # cached blocks were still held. Release each chunk before the next.
     first = None
     for i in range(0, tokens.shape[0], chunk):
         out = C.decode_tokens(vq, tokens[i:i + chunk], image_size)
-        first = out if first is None else first
+        if first is None:
+            first = out.cpu()
+        del out
+        C.empty_cache(tokens.device)
     return first
 
 
@@ -69,7 +76,7 @@ def bench_one(args, device, gpt, vq, tracker, kind, window, kv, bs, env, n_warmu
             torch.manual_seed(args.seed + 10_000 + i)
             C.generate_tokens(gpt, labels, kind, window, **gen_kw)
 
-        ar_s, dec_s, steps, qtok, ar_peaks, dec_peaks = [], [], [], [], [], []
+        ar_s, dec_s, steps, qtok, ar_peaks, ar_reserved, dec_peaks = [], [], [], [], [], [], []
         images = None
         C.free_kv_cache(gpt)
         C.empty_cache(device)
@@ -84,6 +91,10 @@ def bench_one(args, device, gpt, vq, tracker, kind, window, kv, bs, env, n_warmu
             with C.Timer(device) as t_ar:
                 tokens = C.generate_tokens(gpt, labels, kind, window, **gen_kw)
             ar_peaks.append(C.peak_memory(device, tracker))
+            ar_reserved.append(C.peak_reserved(device, tracker))
+            kv_bytes = C.kv_cache_bytes(gpt)
+            C.free_kv_cache(gpt)              # the decode needs no cache; don't let it set the batch limit
+            C.empty_cache(device)
             C.reset_peak_memory(device)
             with C.Timer(device) as t_dec:
                 images = decode_chunked(vq, tokens, args.image_size, args.decode_chunk)
@@ -109,11 +120,12 @@ def bench_one(args, device, gpt, vq, tracker, kind, window, kv, bs, env, n_warmu
             query_tokens_per_image=qtok[0],  # sequence-dim tokens summed over passes (prefill + decode)
             ms_per_step=1000 * statistics.fmean(ar_s) / statistics.fmean(steps),
             ar_peak_mem_gb=max(ar_peaks) / 2**30,
+            ar_reserved_gb=max(ar_reserved) / 2**30,     # allocated + fragmentation; what the cap limits
             decode_peak_mem_gb=max(dec_peaks) / 2**30,
             peak_mem_gb=max(ar_peaks + dec_peaks) / 2**30,
             static_mem_gb=static / 2**30,
             ar_work_mem_gb=(max(ar_peaks) - static) / 2**30,   # KV cache + activations of generation
-            kv_cache_gb=C.kv_cache_bytes(gpt) / 2**30,
+            kv_cache_gb=kv_bytes / 2**30,
             weights_gb=sum(p.numel() * p.element_size() for p in gpt.parameters()) / 2**30,
         )
         ref = C.PAPER_REF.get((args.gpt_model, name)) if bs == 1 and args.image_size == 384 else None
@@ -143,8 +155,11 @@ def find_max_batch(args, device, gpt, vq, tracker, kind, window, kv, env, cap_by
         rec = bench_one(args, device, gpt, vq, tracker, kind, window, kv, bs, env, n_warmup=0, n_runs=1)
         if rec["status"] != "ok":
             return None, {"probes": probes, "error": f"probe at batch {bs} failed: {rec['status']}"}
-        probes.append({"bs": bs, "ar_peak_gb": rec["ar_peak_mem_gb"], "ar_s": rec["ar_latency_s"]["mean"]})
-    (b0, p0), (b1, p1) = [(p["bs"], p["ar_peak_gb"] * 2**30) for p in probes[:2]]
+        probes.append({"bs": bs, "ar_peak_gb": rec["ar_peak_mem_gb"], "ar_reserved_gb": rec["ar_reserved_gb"],
+                       "ar_s": rec["ar_latency_s"]["mean"]})
+    # Fit on reserved, not allocated, memory: the cap limits what the allocator reserves. On Oct 30 an
+    # allocated-memory fit predicted batches 225-430 for every budgeted cache, and all of them hit OOM.
+    (b0, p0), (b1, p1) = [(p["bs"], p["ar_reserved_gb"] * 2**30) for p in probes[:2]]
     slope = (p1 - p0) / (b1 - b0)
     intercept = p0 - slope * b0
     pred = int((args.max_batch_safety * cap_bytes - intercept) // slope)
@@ -160,7 +175,8 @@ def find_max_batch(args, device, gpt, vq, tracker, kind, window, kv, env, cap_by
         if rec["status"] == "ok":
             rec["max_batch"] = {**info, "found": bs}
             return rec, info
-        print(f"  batch {bs}: OOM, backing off", flush=True)
+        print(f"  batch {bs}: OOM, backing off ({rec.get('error', '')[:200]})", flush=True)
+        info.setdefault("ooms", []).append({"bs": bs, "error": rec.get("error")})
         bs = max(args.max_batch_multiple, int(bs * 0.9) // args.max_batch_multiple * args.max_batch_multiple)
     return None, {**info, "error": "OOM after 4 back-offs"}
 
@@ -193,7 +209,7 @@ def main():
     p.add_argument("--max-batch-safety", type=float, default=0.95, help="'max': fraction of the cap to aim for")
     p.add_argument("--max-batch-multiple", type=int, default=8, help="'max': round the batch down to a multiple of this")
     p.add_argument("--max-batch-limit", type=int, default=0, help="'max': never go above this batch (0 = no limit)")
-    p.add_argument("--decode-chunk", type=int, default=64, help="VQ-decode at most this many images at once")
+    p.add_argument("--decode-chunk", type=int, default=32, help="VQ-decode at most this many images at once")
     p.add_argument("--n-warmup", type=int, default=1)
     p.add_argument("--n-runs", type=int, default=5)
     p.add_argument("--cfg-scale", type=float, default=2.0)
@@ -228,6 +244,11 @@ def main():
                 rec, info = find_max_batch(args, device, gpt, vq, tracker, kind, window, kv, env, cap_bytes)
                 if rec is None:
                     print(f"{args.gpt_model} {m:>8} bs=max FAILED: {info.get('error')}", flush=True)
+                    # keep the failure (probes, fit, each OOM message) so it can be diagnosed later
+                    C.append_jsonl(out, {"method": m, "kind": kind, "window": window, "gpt_model": args.gpt_model,
+                                         "image_size": args.image_size, "batch_size": 0,   # 0 = 'max', not found
+                                         "status": "max_failed", "max_batch_search": info,
+                                         "mem_cap_gb": args.mem_cap_gb, "tag": args.tag, "env": env})
                     continue
             else:
                 rec = bench_one(args, device, gpt, vq, tracker, kind, window, kv, int(bs), env)

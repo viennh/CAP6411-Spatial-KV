@@ -9,7 +9,7 @@
 #     INSTALL_DEPS=0 nohup bash scripts/my-ai-server/kv_fidelity.sh > /dev/null 2>&1 &
 #
 # One run per decoder in DECODERS, one after the other. Results go to
-# results/kv_fidelity_<MODEL>_<decoder>_bv.jsonl (+ .npz maps), kept apart from the M4 files:
+# results/kv_fidelity_<MODEL>_<decoder>[SUFFIX]_bv.jsonl (+ .npz maps), kept apart from the M4 files:
 # bf16 kernels differ across devices, so compare policies within one machine.
 
 set -euo pipefail
@@ -28,6 +28,7 @@ N_IMAGES="${N_IMAGES:-32}"
 BATCH="${BATCH:-8}"
 CFG="${CFG:-2.0}"
 SEED="${SEED:-0}"
+SUFFIX="${SUFFIX:-}"         # e.g. _h2o: a separate results file per study
 
 redirect_logs "kv_fidelity"
 install_deps
@@ -43,7 +44,7 @@ echo "============================================="
 
 failed=()
 for DEC in ${DECODERS}; do
-  OUT="${OUT_DIR:-${RESULTS_DIR}}/kv_fidelity_${MODEL}_${DEC}_bv.jsonl"
+  OUT="${OUT_DIR:-${RESULTS_DIR}}/kv_fidelity_${MODEL}_${DEC}${SUFFIX}_bv.jsonl"
   echo "[$(date)] ${DEC} -> ${OUT}"
   if ! python3 -W ignore bench/kv_fidelity.py --gpt-model "${MODEL}" --decoder "${DEC}" --kv "${KV}" \
       --n-images "${N_IMAGES}" --batch-size "${BATCH}" --cfg-scale "${CFG}" --seed "${SEED}" --out "${OUT}"; then

@@ -104,13 +104,22 @@ def peak_memory(device, tracker=None):
     return allocated_memory(device)
 
 
+def peak_reserved(device, tracker=None):
+    """Peak bytes the caching allocator reserved since the last reset (CUDA): what a memory cap limits.
+    Allocated peak plus fragmentation; other devices fall back to peak_memory()."""
+    if device.type == "cuda":
+        return torch.cuda.max_memory_reserved(device)
+    return peak_memory(device, tracker)
+
+
 def set_memory_cap(device, cap_gb):
     """Limit this process to cap_gb of device memory (allocations beyond it raise OOM). Returns the
     usable bytes: the cap, or the whole device without one."""
     if device.type == "cuda":
-        total = torch.cuda.get_device_properties(device.index or 0).total_memory
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        total = torch.cuda.get_device_properties(idx).total_memory
         if cap_gb:
-            torch.cuda.set_per_process_memory_fraction(min(1.0, cap_gb * 2**30 / total), device)
+            torch.cuda.set_per_process_memory_fraction(min(1.0, cap_gb * 2**30 / total), idx)
         return int(cap_gb * 2**30) if cap_gb else total
     if device.type == "mps":
         total = torch.mps.recommended_max_memory()
@@ -136,6 +145,8 @@ def env_info(device):
         "torch": torch.__version__,
         "device": device.type,
         "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+        "alloc_conf": os.environ.get("PYTORCH_ALLOC_CONF") or os.environ.get("PYTORCH_CUDA_ALLOC_CONF"),
+        "attn_impl": os.environ.get("SKV_ATTN", "math"),   # decode attention kernel (gpt.ATTN_IMPL)
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
     }
     if device.type == "cuda":
@@ -182,16 +193,22 @@ def load_vq(device, vq_ckpt=None, vq_model="VQ-16", codebook_size=16384, codeboo
 
 
 def load_gpt(device, gpt_model="GPT-XL", gpt_ckpt=None, image_size=384, downsample=16,
-             precision="bf16", codebook_size=16384, num_classes=1000):
+             precision="bf16", codebook_size=16384, num_classes=1000, model_type="c2i", cls_token_num=1):
     dtype = {"none": torch.float32, "fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[precision]
     latent = image_size // downsample
     model = GPT_models[gpt_model](
         vocab_size=codebook_size, block_size=latent ** 2, num_classes=num_classes,
-        cls_token_num=1, model_type="c2i",
+        cls_token_num=cls_token_num, model_type=model_type,
     )
     state = _load_state(gpt_ckpt or PRETRAINED / DEFAULT_CKPT[gpt_model])
     state.pop("freqs_cis", None)
-    model.load_state_dict(state)
+    if model_type == "c2i":
+        model.load_state_dict(state)
+    else:
+        # the T2I checkpoints carry extra keys (the official sampler loads with strict=False); a missing key
+        # would silently leave random weights, so only unexpected ones are tolerated
+        missing, _ = model.load_state_dict(state, strict=False)
+        assert not missing, f"T2I checkpoint is missing {len(missing)} keys, e.g. {missing[:3]}"
     return model.to(device=device, dtype=dtype).eval()
 
 
@@ -199,18 +216,37 @@ def load_gpt(device, gpt_model="GPT-XL", gpt_ckpt=None, image_size=384, downsamp
 def parse_kv(spec):
     """'window128' / 'streaming128' / 'h2o128' / 'h2o128r32' / 'spatial128' / 'spatial128s0f' / 'spatial128fa1'
     -> KVConfig; '' -> None (official cache); 'masked' = official cache with unwritten positions masked. Spatial suffixes: s<n> sinks (default 4), f = distance to the
-    future front, a<alpha> = weight of the attention term (default 0, geometry only)."""
+    future front, a<alpha> = weight of the attention term (default 0, geometry only), x = one decision per pass
+    shared by all layers (A_k summed over layers). Then e<N> = decide every N passes (window / streaming / spatial)
+    and d = collect A_k only on decision passes (fused attention otherwise; needs e<N>), e.g. spatial128fa1000xe4d."""
     if not spec:
         return None
     import re
-    m = re.fullmatch(r"(window|streaming|h2o|spatial|full|masked)(\d*)(?:s(\d+))?(?:r(\d+))?(f)?(?:a(\d+(?:\.\d+)?))?", spec)
+    m = re.fullmatch(r"(window|streaming|h2o|spatial|full|masked)(\d*)(?:s(\d+))?(?:r(\d+))?(m)?(f)?(?:a(\d+(?:\.\d+)?))?"
+                     r"(x)?(?:e(\d+))?(d)?", spec)
     if not m:
         raise ValueError(f"bad kv spec {spec!r}")
-    policy, budget, sink, recent, fut, alpha = m.groups()
+    policy, budget, sink, recent, mean, fut, alpha, share, every, sod = m.groups()
+    if mean and policy != "h2o":
+        raise ValueError(f"suffix 'm' (mean attention) applies to h2o: {spec!r}")
+    if sink and policy not in ("streaming", "spatial", "h2o"):
+        raise ValueError(f"suffix 's<n>' (sinks) applies to streaming / spatial / h2o: {spec!r}")
+    if recent and policy != "h2o":
+        raise ValueError(f"suffix 'r<n>' (recent window) applies to h2o: {spec!r}")
+    h2o = policy == "h2o"
+    if (share or sod) and not (policy == "spatial" and alpha and float(alpha) > 0):
+        raise ValueError(f"suffixes 'x' (share across layers) and 'd' (A_k on decision passes) need spatial with "
+                         f"a<alpha> > 0: {spec!r}")
+    if sod and not every:
+        raise ValueError(f"suffix 'd' needs e<N> (N > 1): {spec!r}")
+    if every and policy not in ("window", "streaming", "spatial"):
+        raise ValueError(f"suffix 'e<N>' (decide every N passes) applies to window / streaming / spatial: {spec!r}")
     if (fut or alpha) and policy != "spatial":
         raise ValueError(f"suffixes 'f' and 'a<alpha>' only apply to spatial: {spec!r}")
-    return KVConfig(policy=policy, budget=int(budget or 0), n_sink=int(sink) if sink else 4,
-                    recent=int(recent) if recent else -1, future=bool(fut), alpha=float(alpha or 0))
+    return KVConfig(policy=policy, budget=int(budget or 0), n_sink=int(sink) if sink and not h2o else 4,
+                    h2o_sink=int(sink) if sink and h2o else 0, h2o_mean=bool(mean),
+                    recent=int(recent) if recent else -1, future=bool(fut), alpha=float(alpha or 0),
+                    every=int(every) if every else 1, share=bool(share), stats_on_decide=bool(sod))
 
 
 def parse_method(m):
@@ -228,6 +264,8 @@ def parse_method(m):
     for kind in ("zipar", "sjd"):
         if dec.startswith(kind):
             w = dec[len(kind):]
+            if kind == "sjd" and kv is not None and kv.every > 1:
+                raise ValueError(f"{m!r}: SJD rewrites draft positions; 'e<N>' needs each position written once")
             return kind, int(w) if w else (16 if kind == "sjd" else 8), kv
     raise ValueError(f"unknown method {m!r}")
 
@@ -239,21 +277,24 @@ def method_name(kind, window, kv=None):
 
 @torch.no_grad()
 def generate_tokens(model, labels, kind, window, cfg_scale=2.0, cfg_interval=-1,
-                    temperature=1.0, top_k=0, top_p=1.0, kv=None, stats=None):
-    """Returns [B, H*W] VQ indices in raster order. kv: KVConfig for a budgeted cache (None = official)."""
+                    temperature=1.0, top_k=0, top_p=1.0, kv=None, stats=None, emb_masks=None):
+    """Returns [B, H*W] VQ indices in raster order. kv: KVConfig for a budgeted cache (None = official).
+    labels: class ids (c2i) or caption embeddings [B, T, D] with their padding masks emb_masks (t2i)."""
     model.reset_zipar()  # ZipAR keeps per-image row state on the model; always clear it.
     model.kv_config = kv
     n_tokens = model.block_size
     sampling = dict(temperature=temperature, top_k=top_k, top_p=top_p, sample_logits=True)
     try:
         if kind == "vanilla":
-            out = gen_vanilla.generate(model, labels, n_tokens, cfg_scale=cfg_scale, cfg_interval=cfg_interval, **sampling)
+            out = gen_vanilla.generate(model, labels, n_tokens, emb_masks=emb_masks, cfg_scale=cfg_scale,
+                                       cfg_interval=cfg_interval, **sampling)
         elif kind == "zipar":
             model.zipar_window_size = window
-            out = gen_zipar.generate(model, labels, n_tokens, cfg_scale=cfg_scale, cfg_interval=cfg_interval, **sampling)
+            out = gen_zipar.generate(model, labels, n_tokens, emb_masks=emb_masks, cfg_scale=cfg_scale,
+                                     cfg_interval=cfg_interval, **sampling)
         elif kind == "sjd":
-            out = gen_sjd.generate(model, labels, n_tokens, cfg_scale=cfg_scale, cfg_interval=cfg_interval,
-                                   sjd_window=window, stats=stats, **sampling)
+            out = gen_sjd.generate(model, labels, n_tokens, emb_masks=emb_masks, cfg_scale=cfg_scale,
+                                   cfg_interval=cfg_interval, sjd_window=window, stats=stats, **sampling)
         else:
             raise ValueError(kind)
     finally:

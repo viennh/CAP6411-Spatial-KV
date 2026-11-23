@@ -321,6 +321,54 @@ def test_replay_full_cache_and_budget():
         print(f"  {kind:7s} max |dlogp|: official vs full {d_off:.1e}, budget>=seq vs full {d_bud:.1e}")
 
 
+def test_vectorized_assign_matches_sequential():
+    """SlotTable.assign places all positions of a forward at once; under eviction in ZipAR order (several
+    positions per forward) it must keep exactly what one-at-a-time assignment keeps."""
+    from autoregressive.models.kv_cache import SlotTable
+    m, labels, tokens, steps = _record_tiny("zipar")
+    kvs = [KVConfig("window", 12), KVConfig("streaming", 12), KVConfig("spatial", 12, future=True),
+           KVConfig("spatial", 14), KVConfig("spatial", 12, future=True, alpha=1.0)]
+    fast = [lp for _, lps in R.replay(m, steps, kvs, 2) for lp in lps]
+    orig = SlotTable.assign
+    SlotTable.assign = lambda self, ip, pol: (pol.begin(ip), self._assign_sequential(ip, pol))[1]
+    try:
+        slow = [lp for _, lps in R.replay(m, steps, kvs, 2) for lp in lps]
+    finally:
+        SlotTable.assign = orig
+    err = max((a - b).abs().max().item() for a, b in zip(fast, slow))
+    assert err < 1e-5, f"vectorized assign differs from sequential by {err}"
+    print(f"  zipar order, budgets 12/14: vectorized vs sequential assign max |dlogp| = {err:.1e}")
+
+
+def test_spatial_geometry_follows_in_place_input_pos():
+    """vanilla's decode loop advances input_pos in place; SpatialPolicy's per-forward geometry cache must
+    still recompute every pass. Greedy vanilla decoding under eviction must equal an uncached run."""
+    from autoregressive.models.kv_cache import SpatialPolicy
+    kw = dict(cfg_scale=2.0, temperature=1.0, top_k=0, top_p=1.0, sample_logits=False)
+    labels = torch.tensor([1, 2])
+    outs = []
+    orig = SpatialPolicy.begin
+    for cached in (True, False):
+        if not cached:
+            def uncached(self, input_pos):
+                self._begun = None
+                return orig(self, input_pos)
+            SpatialPolicy.begin = uncached
+        try:
+            for cfg in (KVConfig("spatial", 12, future=True), KVConfig("spatial", 12, future=True, alpha=1.0),
+                        KVConfig("spatial", 14)):
+                m = tiny_model(seed=3)
+                m.kv_config = cfg
+                outs.append(gen_vanilla.generate(m, labels, 36, **kw))
+                m.kv_config = None
+        finally:
+            SpatialPolicy.begin = orig
+    n = len(outs) // 2
+    for a, b in zip(outs[:n], outs[n:]):
+        assert torch.equal(a, b), "cached geometry differs from recomputed geometry in vanilla decoding"
+    print("  vanilla decode (in-place input_pos): cached spatial geometry = recomputed, 3 configs")
+
+
 def test_masked_official_cache_equals_full():
     """'masked' (official KVCache, unwritten positions masked in the causal mask) must give the same attention
     as the budgeted no-eviction cache in ZipAR order, and leave vanilla (raster) unchanged."""
@@ -346,6 +394,129 @@ def test_masked_official_cache_equals_full():
     s = gen_sjd.generate(m, torch.tensor([1, 2]), 36, sjd_window=6, **kw)
     assert m.kv_manager is None and z.shape == s.shape == (2, 36)
     m.kv_config = None
+
+
+def test_t2i_padding_mask_respected_by_all_caches():
+    """Text-to-image: padded caption tokens are masked per sample. Budgeted caches (which build their own
+    attention mask) must honour it, so with no eviction every cache gives the official greedy decoding."""
+    torch.manual_seed(0)
+    m = Transformer(ModelArgs(dim=64, n_layer=3, n_head=4, vocab_size=64, block_size=36, cls_token_num=4,
+                              caption_dim=8, model_type="t2i"))
+    for p_ in m.parameters():
+        nn.init.normal_(p_, std=0.3)
+    m.eval()
+    cond = torch.randn(2, 4, 8)
+    emb_masks = torch.tensor([[0, 0, 1, 1], [1, 1, 1, 1]])     # left padding, as LlamaGen's sampler does
+    cond = cond * emb_masks[..., None]
+    kw = dict(cfg_scale=1.0, temperature=1.0, top_k=0, top_p=1.0, sample_logits=False)
+
+    def run(kind, kv, masks=emb_masks):
+        m.kv_config = kv
+        m.reset_zipar(); m.zipar_window_size = 3
+        g = gen_vanilla if kind == "vanilla" else gen_zipar
+        out = g.generate(m, cond, 36, emb_masks=masks, **kw)
+        m.reset_zipar(); m.kv_config = None
+        return out
+
+    for kind in ("vanilla", "zipar"):
+        ref = run(kind, None if kind == "vanilla" else KVConfig("masked"))
+        for kv in (KVConfig("full"), KVConfig("masked"), KVConfig("streaming", 40), KVConfig("spatial", 40, alpha=1.0)):
+            got = run(kind, kv)
+            assert torch.equal(got, ref), f"{kind}@{kv.describe()}: greedy decoding differs from reference"
+        assert not torch.equal(run(kind, KVConfig("full"), torch.ones_like(emb_masks)), ref), \
+            "the padding mask has no effect, so this test proves nothing"
+    print("  t2i (left-padded captions): full / masked / budget>=seq match the reference, vanilla and ZipAR")
+
+
+
+def test_fused_attention_matches_math():
+    """SKV_ATTN=fused (gpt.set_attn_impl) changes only the attention kernel: in fp32 every cache gives the same
+    logits as the released math path, in raster and ZipAR order (on CUDA in bf16 they differ by rounding only)."""
+    from autoregressive.models import gpt as G
+    cfgs = [None, KVConfig("masked"), KVConfig("streaming", budget=20), KVConfig("spatial", budget=20, alpha=1000.0)]
+    for kind in R.DECODERS:
+        m, labels, tokens, steps = _record_tiny(kind)
+        out = {}
+        for impl in ("math", "fused"):
+            G.set_attn_impl(impl)
+            out[impl] = [o for _, o in R.replay(m, steps, cfgs, 2)]
+        G.set_attn_impl("math")
+        d = max((a - b).abs().max().item() for sa, sb in zip(out["math"], out["fused"]) for a, b in zip(sa, sb))
+        assert d < 1e-4, f"{kind}: fused differs from math by {d}"
+        print(f"  {kind:7s} max |dlogp| fused vs math over 4 caches: {d:.1e}")
+
+
+
+def test_decide_every_n_passes():
+    """KVConfig.every (spec suffix e<N>, F41): evictions decided every N passes from a queue of slots emptied ahead.
+    (1) With room for every position it never evicts: same logits as the no-eviction cache (the official one
+    attends unwritten slots in ZipAR order, F3). (2) With recency
+    (StreamingLLM) it never drops the prefix / sinks or this pass's positions, caches each position once (also in
+    ZipAR order, which re-feeds row starts), and in raster order keeps a subset of what every=1 keeps.
+    (3) SJD is refused (it rewrites draft positions)."""
+    from autoregressive.models.kv_cache import SlotTable, StreamingPolicy
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+    import common as C
+    for kind in R.DECODERS:
+        m, labels, tokens, steps = _record_tiny(kind)
+        d = 0.0
+        cfgs = [KVConfig("full"), KVConfig("spatial", budget=64, alpha=1000.0, every=4),
+                KVConfig("spatial", budget=64, alpha=1000.0, share=True),
+                KVConfig("spatial", budget=64, alpha=1000.0, every=4, share=True, stats_on_decide=True)]
+        for _, (full, *rest) in R.replay(m, steps, cfgs, 2):
+            for out in rest:
+                d = max(d, (out - full).abs().max().item())
+        assert d < 1e-4, f"{kind}: e4 / x / xe4d without eviction differ from the no-eviction cache by {d}"
+    P, S, N = 1, 12, 37
+    _, _, _, zsteps = _record_tiny("zipar")
+    zipar_passes = [st.pos.clone() for st in zsteps]   # real ZipAR order: rows overlap and row starts are re-fed
+    raster = [torch.tensor([i]) for i in range(N)]
+    for passes in (raster, zipar_passes):
+        tables = {e: (SlotTable(S, "cpu"), StreamingPolicy(KVConfig("streaming", budget=S, every=e), P, 6, N))
+                  for e in (1, 3)}
+        nxt = 0
+        for ip in passes:
+            nxt = max(nxt, int(ip.max()) + 1)
+            for e, (tb, pol) in tables.items():
+                slots = tb.assign(ip, pol)
+                assert len(set(slots.tolist())) == len(slots), "a slot given twice in one pass"
+                held = tb.pos[tb.pos >= 0].tolist()
+                assert len(held) == len(set(held)), f"e={e}: a position cached twice"
+                assert all(p in held for p in range(min(nxt, P + 4))), f"e={e}: prefix or sink evicted"
+                assert all(p in held for p in ip.tolist()), f"e={e}: this pass's positions are not all cached"
+            kept1 = set(tables[1][0].pos[tables[1][0].pos >= 0].tolist())
+            kept3 = set(tables[3][0].pos[tables[3][0].pos >= 0].tolist())
+            if passes is raster:   # ZipAR writes low positions late, so every=3 may briefly keep one every=1 dropped
+                assert kept3 <= kept1, f"every=3 keeps {kept3 - kept1}, which every=1 evicted"
+    try:
+        C.parse_method("sjd16@streaming128e4")
+        raise AssertionError("SJD with e<N> must be refused")
+    except ValueError:
+        pass
+    assert C.parse_kv("spatial128fa1000e4").describe() == "spatial128fa1000e4"
+    for spec in ("spatial128fa1000x", "spatial128fa1000xe4d", "spatial128fa1000e4d", "h2o128s4r32m", "h2o64m",
+                 "h2o128s4", "h2o128r16"):
+        assert C.parse_kv(spec).describe() == spec, spec
+    for bad in ("streaming128x", "spatial128fx", "spatial128fa1000d", "streaming128m", "spatial128r8"):
+        try:
+            C.parse_kv(bad)
+            raise AssertionError(f"{bad} must be refused")
+        except ValueError:
+            pass
+    # H2O ablation: s<n> keeps the sinks, the recent window survives, and the mean score is acc / cnt
+    from autoregressive.models.kv_cache import H2OPolicy
+    tb, pol = SlotTable(S, "cpu"), H2OPolicy(KVConfig("h2o", budget=S, recent=4, h2o_sink=2, h2o_mean=True), P)
+    g = torch.Generator().manual_seed(0)
+    for ip in raster:
+        tb.assign(ip, pol)
+        held = tb.pos[tb.pos >= 0].tolist()
+        t = int(ip)
+        assert all(p in held for p in range(min(t + 1, P + 2))), "h2o s2: prefix or sink evicted"
+        assert all(p in held for p in range(max(0, t - 3), t + 1)), "h2o r4: recent window evicted"
+        tb.acc += torch.rand(S, generator=g) * (tb.pos >= 0)
+        tb.cnt += (tb.pos >= 0).float()
+    assert torch.allclose(pol.priority(tb.pos, tb.acc, torch.tensor(N), tb.cnt), tb.acc / tb.cnt.clamp(min=1))
+    print("  no eviction: e4, x, xe4d == full; streaming e3 invariants hold in raster and ZipAR order; SJD refused")
 
 
 if __name__ == "__main__":

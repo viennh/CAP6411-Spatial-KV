@@ -18,12 +18,13 @@ import torch
 from torch.nn import functional as F
 
 from autoregressive.models.generate import logits_to_probs, prefill
+from autoregressive.models.gpt import decode_sdp_context
 
 
 def _cfg_logits(model, x, input_pos, cfg_scale, cfg_flag):
     # Same attention kernel as the official vanilla/ZipAR decode loops (math SDPA on CUDA), so
     # latency comparisons are like for like; without it SJD alone would use flash/mem-efficient.
-    with torch.backends.cuda.sdp_kernel(enable_flash=False, enable_mem_efficient=False, enable_math=True):
+    with decode_sdp_context():
         if cfg_scale > 1.0:
             logits, _ = model(torch.cat([x, x]), cond_idx=None, input_pos=input_pos)
             cond_logits, uncond_logits = torch.split(logits, len(logits) // 2, dim=0)

@@ -32,21 +32,33 @@ for ENTRY in ${METHODS:?set METHODS=\"sjd16 ...\"}; do
     echo "[$(date)] ${SET}: already scored, skipping (RESCORE=1 to redo)"
     continue
   fi
+  # one pipeline per set: two runs of the same set write the same sample folder (Nov 22, GPU 0 + GPU 1)
+  LOCK="${CODE_ROOT}/samples/.${SET}.lock"
+  mkdir -p "${CODE_ROOT}/samples"
+  if ! mkdir "${LOCK}" 2>/dev/null; then
+    echo "[$(date)] ${SET}: another pipeline holds ${LOCK} (pid $(cat "${LOCK}/pid" 2>/dev/null || echo '?')), skipping;"\
+         "remove it if that run is gone"
+    failed+=("${ENTRY}")
+    continue
+  fi
+  echo $$ > "${LOCK}/pid"
+  trap 'rm -rf "${LOCK}"' EXIT
   echo "[$(date)] ${SET}: sampling on GPUs ${GPUS}"
   if ! RUN_ID="${RUN_ID}_${METHOD}_s${SEED}" GPUS="${GPUS}" MODEL="${MODEL}" METHOD="${METHOD}" N="${N}" CFG="${CFG}" SEED="${SEED}" \
       bash "${SCRIPT_DIR}/sample_fid.sh"; then
     echo "[$(date)] ${SET}: sampling FAILED, see logs/sample_fid_${METHOD}_${RUN_ID}_${METHOD}_s${SEED}*"
-    failed+=("${ENTRY}")
+    failed+=("${ENTRY}"); rm -rf "${LOCK}"
     continue
   fi
   echo "[$(date)] ${SET}: scoring on GPU ${EVAL_GPU}"
   if ! RUN_ID="${RUN_ID}_${METHOD}_s${SEED}" SETS="${SET}" CUDA_VISIBLE_DEVICES="${EVAL_GPU}" \
       bash "${SCRIPT_DIR}/fid_eval.sh"; then
     echo "[$(date)] ${SET}: scoring FAILED, see logs/fid_eval_${RUN_ID}_${METHOD}_s${SEED}.err"
-    failed+=("${ENTRY}")
+    failed+=("${ENTRY}"); rm -rf "${LOCK}"
     continue
   fi
   echo "[$(date)] ${SET}: $(tr '\n' ' ' < "${CODE_ROOT}/results/fid_${SET}.txt")"
+  rm -rf "${LOCK}"
 done
 
 if (( ${#failed[@]} )); then
