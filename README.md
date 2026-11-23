@@ -6,11 +6,18 @@ project, built on [LlamaGen](https://github.com/FoundationVision/LlamaGen) and t
 
 > Nguyen & Cortina. *Spatial-KV: Fast Autoregressive Image Generation via Parallel Decoding × Locality-Aware
 > KV-Cache Compression.* CAP 6411 Final Project Report, University of Central Florida, 2026.
-> **Paper:** [Spatial_KV_Paper.pdf](Spatial_KV_Paper.pdf)
+> **Paper:** [Spatial_KV_Paper.pdf](assets/Spatial_KV_Paper.pdf)
 
 Autoregressive (AR) image models such as LlamaGen generate one token per forward pass, and every layer's
 key-value (KV) cache grows with every token. Spatial-KV attacks both costs at inference time, with no
 retraining:
+
+![Spatial-KV framework overview](assets/overview.png)
+
+*(a) The frozen LlamaGen transformer generates several rows per pass with masked ZipAR, and every layer reads from
+a budgeted KV cache managed by Spatial-KV. (b) Each layer keeps `B` slots; apart from the protected prefix and
+sinks, a new token replaces the token with the lowest score `S_k`. (c) One ZipAR pass on an 8×8 grid: unwritten
+slots (hatched) are masked, and tokens far from the front are evicted first.*
 
 | component | what it does | effect |
 |---|---|---|
